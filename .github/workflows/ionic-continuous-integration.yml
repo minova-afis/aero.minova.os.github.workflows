@@ -15,17 +15,37 @@ on:
         description: "Container registry to be used, e.g. ghcr.io, docker.io"
         type: string
         default: "ghcr.io"
+      node-version:
+        description: "Node.js version when node-version-file is not specified"
+        type: string
+        default: "22.23.2"
+      node-version-file:
+        description: "Optional Node.js version file relative to the repository root"
+        type: string
+        default: ""
+      test-command:
+        description: "Test command executed in app; override for Jest projects"
+        type: string
+        default: "npm test --code-coverage -- --watch=false --browsers=ChromeHeadless"
+      run-build:
+        description: "Run npm run build before tests"
+        type: boolean
+        default: false
+      run-lint:
+        description: "Run npm run lint before tests"
+        type: boolean
+        default: false
     outputs:
       container-image:
         description: "Fully qualified name of the prepared container image"
-        value: ${{jobs.build.outputs.container-image}}
+        value: ${{ jobs.build.outputs.container-image }}
 
 jobs:
   build:
     name: build, analyze, containerize ... repeat
     runs-on: ubuntu-latest
     outputs:
-      container-image: ${{steps.container-name-and-githash.outputs.container-image}}
+      container-image: ${{ steps.container-name-and-githash.outputs.container-image }}
     permissions: write-all
 
     steps:
@@ -33,39 +53,43 @@ jobs:
         id: branch-name
         uses: tj-actions/branch-names@v8.0.1
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # Shallow clones should be disabled for a better relevancy of analysis
 
-      - name: Authenticate with GitHub Package Registry
-        run: |
-          echo "@minova-afis:registry=https://npm.pkg.github.com" >> app/.npmrc
-          echo "//npm.pkg.github.com/:_authToken=${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}" >> app/.npmrc
-
-      - name: Cache Node.js modules
-        uses: actions/cache@v4
+      - name: Set up Node.js and npm cache
+        uses: actions/setup-node@v7
         with:
-          path: app/node_modules
-          key: ${{ runner.os }}-node-modules-${{ hashFiles('**/app/package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-node-modules-
-    
-      - name: Authenticate with GitHub Package Registry
-        run: |
-          echo "@minova-afis:registry=https://npm.pkg.github.com" >> app/.npmrc
-          echo "//npm.pkg.github.com/:_authToken=${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}" >> app/.npmrc
-
-      #TODO: - name: Use npm cache
+          node-version: ${{ inputs.node-version-file == '' && inputs.node-version || '' }}
+          node-version-file: ${{ inputs.node-version-file }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+          registry-url: https://npm.pkg.github.com
+          scope: '@minova-afis'
 
       - name: Install dependencies
-        run: |
-          cd app 
-          npm install --legacy-peer-deps
+        working-directory: app
+        run: npm ci --strict-peer-deps=true --legacy-peer-deps=false --force=false
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
+
+      - name: Production build
+        if: inputs.run-build
+        working-directory: app
+        run: npm run build
+
+      - name: Lint
+        if: inputs.run-lint
+        working-directory: app
+        run: npm run lint
 
       - name: Test and coverage
-        run: |
-          cd app
-          npm test --code-coverage -- --watch=false --browsers=ChromeHeadless
+        working-directory: app
+        run: ${{ inputs.test-command }}
+
+      - name: Check dependencies
+        working-directory: app
+        run: npm ls --all
 
       - uses: sonarsource/sonarqube-scan-action@master
         env:
@@ -75,9 +99,9 @@ jobs:
       - name: publish artifact
         if: inputs.do-publish == true
         shell: bash
-        run: |
-           npm publish
-
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
 
       - name: prepare container image name
         if: inputs.do-containerize == true
@@ -85,18 +109,20 @@ jobs:
         shell: bash
         run: |
           VERSION=$(node -p "require('./app/package.json').version")
-
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "container-image=${{ inputs.registry }}/${{ github.repository_owner }}/${{ github.event.repository.name }}:$VERSION" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "container-image=${{ inputs.registry }}/${{ github.repository_owner }}/${{ github.event.repository.name }}:$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: build & push container image '${{ steps.container-name-and-githash.outputs.container-image }}'
         if: inputs.do-containerize == true && steps.branch-name.outputs.ref_branch == 'main' && github.event_name != 'pull_request'
-        uses: mr-smithers-excellent/docker-build-push@v6.4
+        uses: mr-smithers-excellent/docker-build-push@v6.11
         with:
           image: ${{ github.event.repository.name }}
           addLatest: true
           tags: ${{ steps.container-name-and-githash.outputs.version }}, latest
           dockerfile: ./app/Dockerfile
+          enableBuildKit: true
+          cacheFrom: type=gha
+          cacheTo: type=gha,mode=max
           registry: ${{ inputs.registry }}
           username: ${{ secrets.GHCR_USERNAME }}
           password: ${{ secrets.GHCR_PASSWORD }}
