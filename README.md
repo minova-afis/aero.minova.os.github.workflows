@@ -56,13 +56,6 @@ Release workflow for Maven POM projects.
 #### `java-continuous-integration.yml`
 Standard CI pipeline for Java projects.
 
-- Existing inputs and defaults from `main` are preserved. Maven caching remains enabled by default and can be disabled with `do-maven-cache: false`.
-- Container builds publish the existing UTC date/commit tag (`YYYYMMDD_<short-sha>`) and `latest`, using the same branch and event conditions as `main`.
-- With `do-containerize: true`, `container-image` contains the prepared image reference even on branches or pull requests where no image is pushed. Callers must not treat a nonempty output as proof of publication.
-- SonarQube runs under JDK 21 independently of `java-version`, which controls the Maven build.
-- Docker Buildx and its build cache are enabled for publication. SBOM and provenance attestations are optional (`do-container-attestations: true`); they are disabled by default for compatibility with existing registries and consumers.
-- The job retains `main`'s `write-all` token permissions for compatibility with project-specific Maven plugins and tests.
-
 #### `pom-continuous-integration.yml`
 CI pipeline for Maven POM projects.
 
