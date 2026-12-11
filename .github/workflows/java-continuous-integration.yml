@@ -205,7 +205,7 @@ jobs:
       # ============================================================
 
       - name: Set up JDK 21 for Sonar Scan
-        if: inputs.do-sonar-scan == true
+        if: inputs.do-sonar-scan == true && inputs.java-version != '21'
         uses: actions/setup-java@v6
         with:
           distribution: temurin
