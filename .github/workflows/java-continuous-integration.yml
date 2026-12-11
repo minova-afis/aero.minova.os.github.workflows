@@ -260,10 +260,11 @@ jobs:
           if-no-files-found: warn
 
       # ============================================================
-      # Legacy container name and tags (main's public output contract)
+      # Version-based container image tag
+      # Example: 2.6.13-SNAPSHOT -> 2.6.13-dev.142.1
       # ============================================================
 
-      - name: Prepare container image name
+      - name: Prepare version-based container image name
         if: inputs.do-containerize == true
         id: container-name-and-githash
         shell: bash
@@ -271,11 +272,28 @@ jobs:
           REGISTRY: ${{ inputs.registry }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
           REPOSITORY_NAME: ${{ github.event.repository.name }}
+          MAIN_GITHUB_RELEASE_USERNAME: ${{ secrets.MAIN_GITHUB_RELEASE_USERNAME }}
+          MAIN_GITHUB_RELEASE_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
+          GITHUB_ACCESS_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
         run: |
           set -euo pipefail
 
-          GITHUB_SHA_SHORT=$(git rev-parse --short HEAD)
-          IMAGE_TAG="$(date -u +%Y%m%d)_$GITHUB_SHA_SHORT"
+          VERSION=$(mvn --batch-mode -q \
+            -Dstyle.color=never \
+            -P repo-github \
+            --file pom.xml \
+            --settings .github/settings.xml \
+            help:evaluate \
+            -Dexpression=project.version \
+            -DforceStdout)
+
+          BASE_VERSION="${VERSION%-SNAPSHOT}"
+          IMAGE_TAG="${BASE_VERSION}-dev.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+
+          if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Invalid container image tag generated from Maven version"
+            exit 1
+          fi
 
           # main exposes the prepared name even if this run does not publish.
           echo "container-image=$REGISTRY/$REPOSITORY_OWNER/$REPOSITORY_NAME:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
@@ -314,7 +332,7 @@ jobs:
       # ============================================================
       # Container metadata
       #
-      # Retain main's date/SHA tag and latest alias.
+      # Publish exactly one version-based tag.
       # ============================================================
 
       - name: Extract Docker metadata
@@ -327,7 +345,6 @@ jobs:
             latest=false
           tags: |
             type=raw,value=${{ steps.container-name-and-githash.outputs.image-tag }}
-            type=raw,value=latest
 
       # ============================================================
       # Build and publish container image
@@ -453,7 +470,7 @@ jobs:
               echo "| BuildKit cache | Enabled |"
               echo "| SBOM generation | $CONTAINER_ATTESTATIONS |"
               echo "| Provenance enabled (mode=min) | $CONTAINER_ATTESTATIONS |"
-              echo "| Latest tag | Enabled |"
+              echo "| Latest tag | Disabled |"
             else
               echo "No container image was successfully published."
             fi
