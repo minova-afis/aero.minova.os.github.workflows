@@ -28,6 +28,11 @@ on:
         type: boolean
         default: true
 
+      do-container-attestations:
+        description: "Generate SBOM and provenance attestations; requires registry and consumer support"
+        type: boolean
+        default: false
+
       maven-goal:
         description: "Maven goal during the build, e.g. verify, package, install"
         type: string
@@ -45,7 +50,7 @@ on:
 
     outputs:
       container-image:
-        description: "Fully qualified name of the successfully published container image"
+        description: "Fully qualified name of the prepared container image"
         value: ${{ jobs.build.outputs.container-image }}
 
 jobs:
@@ -56,19 +61,16 @@ jobs:
     if: "!contains(github.event.head_commit.message, '[maven-release-plugin]')"
 
     outputs:
-      container-image: ${{ steps.published-image.outputs.container-image }}
+      container-image: ${{ steps.container-name-and-githash.outputs.container-image }}
 
-    permissions:
-      contents: read
-
-    env:
-      SHOULD_PUBLISH: >-
-        ${{ inputs.do-containerize &&
-            github.ref == 'refs/heads/main' &&
-            github.event_name != 'pull_request' &&
-            github.event_name != 'pull_request_target' }}
+    # Preserve main's token permissions for project-specific Maven plugins/tests.
+    permissions: write-all
 
     steps:
+      - name: Get branch name
+        id: branch-name
+        uses: tj-actions/branch-names@v9.0.2
+
       # ============================================================
       # Checkout
       # ============================================================
@@ -109,6 +111,7 @@ jobs:
       # ============================================================
 
       - name: Retrieve NVD database
+        id: nvd-database
         if: inputs.dependency-check-auto-update == false && github.actor != 'dependabot[bot]'
         uses: nick-fields/retry@v4
         with:
@@ -151,24 +154,23 @@ jobs:
       # ============================================================
 
       - name: Maven build (for dependabot)
+        id: maven-dependabot
         if: github.actor == 'dependabot[bot]'
         shell: bash
         run: |
-          set -euo pipefail
+          set -eo pipefail
 
-          read -r -a MAVEN_GOALS <<< "$MAVEN_GOAL"
-
+          # Keep main's shell interpretation of goals, options and quoted values.
           mvn --batch-mode \
             -P repo-github \
             -P all-tests \
-            "${MAVEN_GOALS[@]}" \
+            ${{ inputs.maven-goal }} \
             "-Dusername=$GITHUB_ACCESS_TOKEN" \
             "-DAWS_ACCESS_KEY=$AWS_ACCESS_KEY" \
             "-DAWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY" \
             --file pom.xml \
             --settings .github/settings.xml
         env:
-          MAVEN_GOAL: ${{ inputs.maven-goal }}
           MAIN_GITHUB_RELEASE_USERNAME: ${{ secrets.MAIN_GITHUB_RELEASE_USERNAME }}
           MAIN_GITHUB_RELEASE_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
           GITHUB_ACCESS_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
@@ -180,18 +182,18 @@ jobs:
       # ============================================================
 
       - name: Maven build including OWASP Dependency Check
+        id: maven-build
         if: github.actor != 'dependabot[bot]'
         shell: bash
         run: |
-          set -euo pipefail
+          set -eo pipefail
 
-          read -r -a MAVEN_GOALS <<< "$MAVEN_GOAL"
-
+          # Keep main's shell interpretation of goals, options and quoted values.
           mvn --batch-mode \
             -P repo-github \
             -P all-tests \
-            "${MAVEN_GOALS[@]}" \
-            "org.owasp:dependency-check-maven:$DEPENDENCY_CHECK_GOAL" \
+            ${{ inputs.maven-goal }} \
+            org.owasp:dependency-check-maven:${{ inputs.dependency-check-goal }} \
             "-DautoUpdate=$DEPENDENCY_CHECK_AUTO_UPDATE" \
             "-Dusername=$GITHUB_ACCESS_TOKEN" \
             "-DAWS_ACCESS_KEY=$AWS_ACCESS_KEY" \
@@ -199,8 +201,6 @@ jobs:
             --file pom.xml \
             --settings .github/settings.xml
         env:
-          MAVEN_GOAL: ${{ inputs.maven-goal }}
-          DEPENDENCY_CHECK_GOAL: ${{ inputs.dependency-check-goal }}
           DEPENDENCY_CHECK_AUTO_UPDATE: ${{ inputs.dependency-check-auto-update }}
           MAIN_GITHUB_RELEASE_USERNAME: ${{ secrets.MAIN_GITHUB_RELEASE_USERNAME }}
           MAIN_GITHUB_RELEASE_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
@@ -211,6 +211,15 @@ jobs:
       # ============================================================
       # SonarQube
       # ============================================================
+
+      - name: Set up JDK 21 for Sonar Scan
+        if: inputs.do-sonar-scan == true
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          java-package: jdk
+          cache: ${{ inputs.do-maven-cache && 'maven' || '' }}
 
       - name: SonarQube scan
         id: sonar-scan
@@ -223,14 +232,13 @@ jobs:
             org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
             "-Dsonar.projectKey=$SONAR_PROJECT_KEY" \
             "-Dsonar.branch.name=$SONAR_BRANCH_NAME" \
-            "-Dsonar.java.jdkHome=$JAVA_HOME" \
             -Dsonar.scanner.connectTimeout=120000 \
             -Dsonar.scanner.socketTimeout=120000 \
             --file pom.xml \
             --settings .github/settings.xml
         env:
           SONAR_PROJECT_KEY: ${{ github.repository_owner }}_${{ github.event.repository.name }}
-          SONAR_BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+          SONAR_BRANCH_NAME: ${{ steps.branch-name.outputs.current_branch }}
           MAIN_GITHUB_RELEASE_USERNAME: ${{ secrets.MAIN_GITHUB_RELEASE_USERNAME }}
           MAIN_GITHUB_RELEASE_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
           GITHUB_ACCESS_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
@@ -243,6 +251,7 @@ jobs:
       # ============================================================
 
       - name: Store report of Dependency Check
+        id: dependency-check-report
         if: ${{ !cancelled() && github.actor != 'dependabot[bot]' }}
         uses: actions/upload-artifact@v7
         with:
@@ -251,50 +260,43 @@ jobs:
           if-no-files-found: warn
 
       # ============================================================
-      # Version-based container image tag
-      #
-      # Example:
-      # Maven version: 2.6.13-SNAPSHOT
-      # Container tag: 2.6.13-dev.142.1
+      # Legacy container name and tags (main's public output contract)
       # ============================================================
 
-      - name: Prepare version-based container image tag
-        if: env.SHOULD_PUBLISH == 'true'
-        id: maven-version
+      - name: Prepare container image name
+        if: inputs.do-containerize == true
+        id: container-name-and-githash
         shell: bash
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          REPOSITORY_NAME: ${{ github.event.repository.name }}
         run: |
           set -euo pipefail
 
-          VERSION=$(mvn --batch-mode -q \
-            -Dstyle.color=never \
-            -P repo-github \
-            --file pom.xml \
-            --settings .github/settings.xml \
-            help:evaluate \
-            -Dexpression=project.version \
-            -DforceStdout)
+          GITHUB_SHA_SHORT=$(git rev-parse --short HEAD)
+          IMAGE_TAG="$(date -u +%Y%m%d)_$GITHUB_SHA_SHORT"
 
-          BASE_VERSION="${VERSION%-SNAPSHOT}"
-          IMAGE_TAG="${BASE_VERSION}-dev.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
-
-          if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
-            echo "::error::Invalid container image tag generated from Maven version"
-            exit 1
-          fi
-
+          # main exposes the prepared name even if this run does not publish.
+          echo "container-image=$REGISTRY/$REPOSITORY_OWNER/$REPOSITORY_NAME:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
           echo "image-tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
-          echo "Container image tag: $IMAGE_TAG"
-        env:
-          MAIN_GITHUB_RELEASE_USERNAME: ${{ secrets.MAIN_GITHUB_RELEASE_USERNAME }}
-          MAIN_GITHUB_RELEASE_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
-          GITHUB_ACCESS_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
+
+          # The previous Docker action only added the owner for GitHub registries.
+          case "$REGISTRY" in
+            ghcr.io|docker.pkg.github.com)
+              OWNER_LOWER=$(printf '%s' "$REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+              IMAGE_NAME="$REGISTRY/$OWNER_LOWER/$REPOSITORY_NAME"
+              ;;
+            *) IMAGE_NAME="$REGISTRY/$REPOSITORY_NAME" ;;
+          esac
+          echo "image-name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
 
       # ============================================================
       # Container registry authentication
       # ============================================================
 
       - name: Login to container registry
-        if: env.SHOULD_PUBLISH == 'true'
+        if: inputs.do-containerize == true && steps.branch-name.outputs.ref_branch == 'main' && github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           registry: ${{ inputs.registry }}
@@ -306,33 +308,33 @@ jobs:
       # ============================================================
 
       - name: Set up Docker Buildx
-        if: env.SHOULD_PUBLISH == 'true'
+        if: inputs.do-containerize == true && steps.branch-name.outputs.ref_branch == 'main' && github.event_name != 'pull_request'
         uses: docker/setup-buildx-action@v4
 
       # ============================================================
       # Container metadata
       #
-      # Publish exactly one version-based tag.
-      # Do not publish latest or additional SHA tags.
+      # Retain main's date/SHA tag and latest alias.
       # ============================================================
 
       - name: Extract Docker metadata
-        if: env.SHOULD_PUBLISH == 'true'
+        if: inputs.do-containerize == true && steps.branch-name.outputs.ref_branch == 'main' && github.event_name != 'pull_request'
         id: metadata
         uses: docker/metadata-action@v6
         with:
-          images: ${{ inputs.registry }}/${{ github.repository }}
+          images: ${{ steps.container-name-and-githash.outputs.image-name }}
           flavor: |
             latest=false
           tags: |
-            type=raw,value=${{ steps.maven-version.outputs.image-tag }}
+            type=raw,value=${{ steps.container-name-and-githash.outputs.image-tag }}
+            type=raw,value=latest
 
       # ============================================================
       # Build and publish container image
       # ============================================================
 
       - name: Build and push container image
-        if: env.SHOULD_PUBLISH == 'true'
+        if: inputs.do-containerize == true && steps.branch-name.outputs.ref_branch == 'main' && github.event_name != 'pull_request'
         id: docker-build
         uses: docker/build-push-action@v7
         with:
@@ -344,22 +346,21 @@ jobs:
           labels: ${{ steps.metadata.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          sbom: true
-          provenance: mode=min
+          sbom: ${{ inputs.do-container-attestations }}
+          provenance: ${{ inputs.do-container-attestations && 'mode=min' || 'false' }}
 
       # ============================================================
       # Publish workflow output
       #
-      # Only expose an image reference after a successful push.
-      # Use the actual tag generated by docker/metadata-action.
+      # Track publication separately from the legacy prepared-name output.
       # ============================================================
 
       - name: Publish container image output
-        if: env.SHOULD_PUBLISH == 'true' && steps.docker-build.outcome == 'success'
+        if: inputs.do-containerize == true && steps.branch-name.outputs.ref_branch == 'main' && github.event_name != 'pull_request' && steps.docker-build.outcome == 'success'
         id: published-image
         shell: bash
         env:
-          CONTAINER_IMAGE: ${{ steps.metadata.outputs.tags }}
+          CONTAINER_IMAGE: ${{ steps.container-name-and-githash.outputs.image-name }}:${{ steps.container-name-and-githash.outputs.image-tag }}
         run: |
           set -euo pipefail
 
@@ -392,6 +393,7 @@ jobs:
 
           CONTAINER_IMAGE: ${{ steps.published-image.outputs.container-image }}
           CONTAINER_DIGEST: ${{ steps.docker-build.outputs.digest }}
+          CONTAINER_ATTESTATIONS: ${{ inputs.do-container-attestations }}
 
         run: |
           set -euo pipefail
@@ -449,9 +451,9 @@ jobs:
               echo "| Digest | \`$CONTAINER_DIGEST\` |"
               echo "| Platform | linux/amd64 |"
               echo "| BuildKit cache | Enabled |"
-              echo "| SBOM generation | Enabled |"
-              echo "| Provenance | mode=min |"
-              echo "| Latest tag | Disabled |"
+              echo "| SBOM generation | $CONTAINER_ATTESTATIONS |"
+              echo "| Provenance enabled (mode=min) | $CONTAINER_ATTESTATIONS |"
+              echo "| Latest tag | Enabled |"
             else
               echo "No container image was successfully published."
             fi
