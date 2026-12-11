@@ -57,7 +57,7 @@ Release workflow for Maven POM projects.
 Standard CI pipeline for Java projects.
 
 - Existing inputs and defaults from `main` are preserved. Maven caching remains enabled by default and can be disabled with `do-maven-cache: false`.
-- Container builds publish one version-based tag: `<Maven version without -SNAPSHOT>-dev.<run number>.<run attempt>` (for example, `2.6.13-dev.142.1`). No `latest` tag is published. Branch and event conditions remain the same as `main`.
+- Container builds publish the existing UTC date/commit tag (`YYYYMMDD_<short-sha>`) by default. Set `use-version-tag: true` to publish `<Maven version without -SNAPSHOT>-dev.<run number>.<run attempt>` instead (for example, `2.6.13-dev.142.1`). Both modes also publish `latest`; the `container-image` output uses the selected date/commit or version-based tag. Maven version evaluation only runs when version tagging is enabled. Publication is restricted to the `main` branch, excluding `pull_request` and `pull_request_target` events.
 - With `do-containerize: true`, `container-image` contains the prepared image reference even on branches or pull requests where no image is pushed. Callers must not treat a nonempty output as proof of publication.
 - SonarQube runs under JDK 21 independently of `java-version`, which controls the Maven build.
 - Docker Buildx and its build cache are enabled for publication. SBOM and provenance attestations are optional (`do-container-attestations: true`); they are disabled by default for compatibility with existing registries and consumers.

@@ -18,6 +18,11 @@ on:
         type: boolean
         default: false
 
+      use-version-tag:
+        description: "Use a Maven-version-based container tag instead of the UTC date/commit tag; latest is published in both modes"
+        type: boolean
+        default: false
+
       do-sonar-scan:
         description: "Should CI flow run a SonarQube scan?"
         type: boolean
@@ -252,11 +257,11 @@ jobs:
           if-no-files-found: warn
 
       # ============================================================
-      # Version-based container image tag
-      # Example: 2.6.13-SNAPSHOT -> 2.6.13-dev.142.1
+      # Container image tag (UTC date/commit by default)
+      # Opt-in version example: 2.6.13-SNAPSHOT -> 2.6.13-dev.142.1
       # ============================================================
 
-      - name: Prepare version-based container image name
+      - name: Prepare container image name
         if: inputs.do-containerize == true
         id: container-name-and-githash
         shell: bash
@@ -264,26 +269,32 @@ jobs:
           REGISTRY: ${{ inputs.registry }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
           REPOSITORY_NAME: ${{ github.event.repository.name }}
+          USE_VERSION_TAG: ${{ inputs.use-version-tag }}
           MAIN_GITHUB_RELEASE_USERNAME: ${{ secrets.MAIN_GITHUB_RELEASE_USERNAME }}
           MAIN_GITHUB_RELEASE_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
           GITHUB_ACCESS_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
         run: |
           set -euo pipefail
 
-          VERSION=$(mvn --batch-mode -q \
-            -Dstyle.color=never \
-            -P repo-github \
-            --file pom.xml \
-            --settings .github/settings.xml \
-            help:evaluate \
-            -Dexpression=project.version \
-            -DforceStdout)
+          if [[ "$USE_VERSION_TAG" == 'true' ]]; then
+            VERSION=$(mvn --batch-mode -q \
+              -Dstyle.color=never \
+              -P repo-github \
+              --file pom.xml \
+              --settings .github/settings.xml \
+              help:evaluate \
+              -Dexpression=project.version \
+              -DforceStdout)
 
-          BASE_VERSION="${VERSION%-SNAPSHOT}"
-          IMAGE_TAG="${BASE_VERSION}-dev.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+            BASE_VERSION="${VERSION%-SNAPSHOT}"
+            IMAGE_TAG="${BASE_VERSION}-dev.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          else
+            GITHUB_SHA_SHORT=$(git rev-parse --short HEAD)
+            IMAGE_TAG="$(date -u +%Y%m%d)_$GITHUB_SHA_SHORT"
+          fi
 
           if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
-            echo "::error::Invalid container image tag generated from Maven version"
+            echo "::error::Invalid container image tag"
             exit 1
           fi
 
@@ -324,7 +335,7 @@ jobs:
       # ============================================================
       # Container metadata
       #
-      # Publish exactly one version-based tag.
+      # Publish the selected tag and the latest alias.
       # ============================================================
 
       - name: Extract Docker metadata
@@ -337,6 +348,7 @@ jobs:
             latest=false
           tags: |
             type=raw,value=${{ steps.container-name-and-githash.outputs.image-tag }}
+            type=raw,value=latest
 
       # ============================================================
       # Build and publish container image
@@ -462,7 +474,7 @@ jobs:
               echo "| BuildKit cache | Enabled |"
               echo "| SBOM generation | $CONTAINER_ATTESTATIONS |"
               echo "| Provenance enabled (mode=min) | $CONTAINER_ATTESTATIONS |"
-              echo "| Latest tag | Disabled |"
+              echo "| Latest tag | Enabled |"
             else
               echo "No container image was successfully published."
             fi
