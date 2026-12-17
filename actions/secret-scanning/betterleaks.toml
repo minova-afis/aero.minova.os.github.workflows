@@ -1,0 +1,4 @@
+title = "MINOVA Secret Scanning"
+
+[extend]
+useDefault = true
