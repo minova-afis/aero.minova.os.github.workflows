@@ -41,6 +41,12 @@ Set `scan-history` to `'true'` to scan available Git history after the snapshot 
     scan-history: 'true'
 ```
 
+## Finding locations
+
+Findings fail the step and produce GitHub error annotations with the repository-relative file path, start line and rule ID. History annotations also include the commit SHA. Check that revision when the file has changed or disappeared. GitHub may limit visible annotations, so check the step log as well.
+
+The action omits annotations with invalid or unsafe metadata. It never prints the report's secret, match, code snippet or commit message fields. File names are visible in logs, so keep sensitive values out of paths.
+
 ## Scope and limits
 
 - Both modes require HEAD to match the event SHA. History scanning also rejects shallow checkouts and Git connectivity failures. Each Betterleaks invocation has a 300-second timeout.
@@ -48,7 +54,7 @@ Set `scan-history` to `'true'` to scan available Git history after the snapshot 
 - The caller must guarantee all required remote refs and event OIDs are fetched. Local connectivity does not establish remote completeness. LFS content, nested repositories, historical submodules, extra agent-readable inputs, archives and scanner-specific traversal/detection gaps are not comprehensively covered. Do not use for these cases without additional checks or isolation. Scan any additional skills/configuration separately before AI access. No workspace changes between gate and agent without rechecking.
 - The neutral filesystem scan root and explicit policy/ignore options mitigate known repository ignore behavior; this combination still needs an end-to-end test. Git history scans are patch-based, not a proof of every historical blob being scanned. No findings is not a guarantee of secret-free content.
 - The binary archive SHA256 is pinned to the upstream release digest. Credential verification is disabled, the scanner environment is minimized, but network access is not technically blocked.
-- Only fixed status messages are published. Raw logs and reports are private temporary files, never artifacts. Cleanup on ordinary shell exit is not secure erasure and is not guaranteed on abrupt termination. The gate stops at the first failed scan. A clean JSON report is required for every successful scan.
+- Only status messages and filtered annotations are published. Raw logs and reports are private temporary files, never artifacts. Cleanup on ordinary shell exit is not secure erasure and is not guaranteed on abrupt termination. The gate stops at the first failed scan. A clean JSON report is required for every successful scan.
 - This is a pilot, not a production security boundary. Validate the real runner, both scan paths, symlink and submodule handling, ignore handling, checkout scope, errors and leak-free logs using synthetic fixtures before enabling Claude.
 
 ## Sources

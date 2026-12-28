@@ -82,6 +82,11 @@ runs:
             --report-path "$work/$name.json" \
             > "$work/$name.log" 2>&1 || status=$?
           if [[ "$status" == 10 ]]; then
+            # Only the allowlisted annotation text may reach the runner.
+            if ! jq -r --arg scan "$name" --arg root "$work/scanroot/repo/" \
+                -f "$GITHUB_ACTION_PATH/annotations.jq" "$work/$name.json" >&3; then
+              echo "::warning::Could not generate secret scanning annotations." >&3
+            fi
             echo "::error::$name: Secrets detected." >&3
             return 10
           elif [[ "$status" != 0 ]]; then
