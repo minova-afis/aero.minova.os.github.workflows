@@ -19,10 +19,6 @@ on:
         description: 'Should CI flow run a SonarQube scan?'
         type: boolean
         default: false
-      do-maven-cache:
-        description: 'Whether to cache Maven dependencies.'
-        type: boolean
-        default: false
       maven-goal:
         description: 'Maven goal during the build, e.g. verify, package, install'
         type: string
@@ -36,48 +32,43 @@ on:
         default: '21'
     outputs:
       container-image:
-        description: 'Fully qualified name of the prepared container image'
-        value: ${{ jobs.build.outputs.container-image }}
+        description: "Fully qualified name of the prepared container image"
+        value: ${{jobs.build.outputs.container-image}}
 
 jobs:
   build:
-    name: build, analyze, containerize
+    name: build, analyze, containerize ... repeat
     runs-on: ubuntu-latest
     if: "!contains(github.event.head_commit.message, '[maven-release-plugin]')"
     outputs:
-      # This is deliberately empty when no image was pushed (for example on a PR).
-      container-image: ${{ steps.published-image.outputs.container-image }}
-    permissions:
-      contents: read
-      
-    env:
-      SHOULD_PUBLISH: >-
-        ${{ inputs.do-containerize &&
-            github.ref == 'refs/heads/main' &&
-            github.event_name != 'pull_request' &&
-            github.event_name != 'pull_request_target' }}
+      container-image: ${{steps.container-name-and-githash.outputs.container-image}}
+    permissions: write-all
+
+    strategy:
+      matrix:
+        java-version:
+          - ${{ inputs.java-version }}
 
     steps:
+      - name: get branch name
+        id: branch-name
+        uses: tj-actions/branch-names@v9.0.2
+
       - name: checkout repository
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-          persist-credentials: false
+          fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
 
       - name: set up JDK
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
-          java-version: ${{ inputs.java-version }}
-          java-package: jdk
-          show-download-progress: true
-          cache: ${{ inputs.do-maven-cache && 'maven' || '' }}
-          cache-dependency-path: |
-            pom.xml
-            **/pom.xml
+          distribution: 'temurin'
+          java-version: ${{ matrix.java-version }}
+          java-package: 'jdk'
+          cache: 'maven'
 
       - name: cache SonarQube packages
-        if: inputs.do-sonar-scan
+        if: inputs.do-sonar-scan == true
         uses: actions/cache@v6
         with:
           path: ~/.sonar/cache
@@ -85,73 +76,78 @@ jobs:
           restore-keys: ${{ runner.os }}-sonar
 
       - name: retrieving NVD database (ghcr.io)
-        if: ${{ !inputs.dependency-check-auto-update && github.actor != 'dependabot[bot]' }}
-        uses: nick-fields/retry@v4
+        if: inputs.dependency-check-auto-update == false
+        uses: nick-invision/retry@v4
         with:
           timeout_minutes: 5
           max_attempts: 3
           retry_wait_seconds: 10
           command: |
-            set -euo pipefail
-            printf '%s' "$GHCR_PASSWORD" |
-              docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
+            echo $GHCR_PASSWORD | docker login ghcr.io -u $GHCR_USERNAME --password-stdin
             id=$(docker create ghcr.io/minova-afis/dependency-check-action:latest)
             mkdir -p ~/.m2/repository/org/owasp/dependency-check-data
-            docker cp "$id:/usr/share/dependency-check/data" ~/.m2/repository/org/owasp/dependency-check-data/7.0
-            docker cp "$id:/usr/share/dependency-check/data" ~/.m2/repository/org/owasp/dependency-check-data/9.0
-            docker rm -v "$id"
+            docker cp $id:/usr/share/dependency-check/data ~/.m2/repository/org/owasp/dependency-check-data/7.0
+            docker cp $id:/usr/share/dependency-check/data ~/.m2/repository/org/owasp/dependency-check-data/9.0
+            docker rm -v $id
         env:
           GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
           GHCR_PASSWORD: ${{ secrets.GHCR_PASSWORD }}
 
-      - name: Maven build (for dependabot)
-        if: github.actor == 'dependabot[bot]'
+      - if: github.actor == 'dependabot[bot]'
+        name: Maven build (for dependabot)
         run: |
-          mvn --batch-mode \
-            -P repo-github -P all-tests \
-            ${{ inputs.maven-goal }} \
-            -Dusername=$GITHUB_ACCESS_TOKEN \
-            -DAWS_ACCESS_KEY=${{ secrets.AWS_ACCESS_KEY }} \
-            -DAWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }} \
-            --file pom.xml \
-            --settings .github/settings.xml
+            mvn --batch-mode \
+              -P repo-github -P all-tests \
+              ${{ inputs.maven-goal }} \
+              -Dusername=$GITHUB_ACCESS_TOKEN \
+              -DAWS_ACCESS_KEY=${{ secrets.AWS_ACCESS_KEY }} \
+              -DAWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }} \
+              --file pom.xml \
+              --settings .github/settings.xml
         env:
           MAIN_GITHUB_RELEASE_USERNAME: ${{ secrets.MAIN_GITHUB_RELEASE_USERNAME }}
           MAIN_GITHUB_RELEASE_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
           GITHUB_ACCESS_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
 
-      - name: Maven build (including OWASP Dependency Check)
-        if: github.actor != 'dependabot[bot]'
+      - if: github.actor != 'dependabot[bot]'
+        name: Maven build (not dependabot, including org.owasp:dependency-check-maven)
         run: |
-          mvn --batch-mode \
-            -P repo-github -P all-tests \
-            ${{ inputs.maven-goal }} \
-            org.owasp:dependency-check-maven:${{ inputs.dependency-check-goal }} \
-            -DautoUpdate=${{ inputs.dependency-check-auto-update }} \
-            -Dusername=$GITHUB_ACCESS_TOKEN \
-            -DAWS_ACCESS_KEY=${{ secrets.AWS_ACCESS_KEY }} \
-            -DAWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }} \
-            --file pom.xml \
-            --settings .github/settings.xml
+            # --no-transfer-progress wird nicht verwendet, da es das Herunterladen von Abhängigkeiten tatsächlich komplett versteck.
+            mvn --batch-mode \
+              -P repo-github -P all-tests \
+              ${{ inputs.maven-goal }} \
+              org.owasp:dependency-check-maven:${{ inputs.dependency-check-goal }} -DautoUpdate=${{inputs.dependency-check-auto-update}} \
+              -Dusername=$GITHUB_ACCESS_TOKEN \
+              -DAWS_ACCESS_KEY=${{ secrets.AWS_ACCESS_KEY }} \
+              -DAWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }} \
+              --file pom.xml \
+              --settings .github/settings.xml
         env:
           MAIN_GITHUB_RELEASE_USERNAME: ${{ secrets.MAIN_GITHUB_RELEASE_USERNAME }}
           MAIN_GITHUB_RELEASE_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
           GITHUB_ACCESS_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
 
+      - name: set up JDK 21 for Sonar Scan
+        if: inputs.do-sonar-scan == true
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: 21
+          java-package: 'jdk'
+          cache: 'maven'
 
       - name: SonarQube scan
-        if: inputs.do-sonar-scan
+        if: inputs.do-sonar-scan == true
         run: |
           mvn --batch-mode \
             org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
-            -Dsonar.projectKey="$SONAR_PROJECT_KEY" \
-            -Dsonar.branch.name="$SONAR_BRANCH_NAME" \
-            -Dsonar.java.jdkHome="$JAVA_HOME" \
+            -Dsonar.projectKey=${{github.repository_owner}}_${{github.event.repository.name}} \
+            -Dsonar.branch.name=${{steps.branch-name.outputs.current_branch}} \
+            -Dsonar.scanner.connectTimeout=120000 \
+            -Dsonar.scanner.socketTimeout=120000 \
             --file pom.xml \
             --settings .github/settings.xml
         env:
-          SONAR_PROJECT_KEY: ${{ github.repository_owner }}_${{ github.event.repository.name }}
-          SONAR_BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
           MAIN_GITHUB_RELEASE_USERNAME: ${{ secrets.MAIN_GITHUB_RELEASE_USERNAME }}
           MAIN_GITHUB_RELEASE_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
           GITHUB_ACCESS_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
@@ -160,86 +156,37 @@ jobs:
           SONAR_LOGIN: ${{ secrets.SONAR_LOGIN }}
 
       - name: store report of Dependency Check
-        if: ${{ !cancelled() && github.actor != 'dependabot[bot]' }}
         uses: actions/upload-artifact@v7
         with:
           name: dependency-check-report.html
           path: target/dependency-check-report.html
 
-      - name: prepare immutable container image tag
-        if: ${{ env.SHOULD_PUBLISH == 'true' }}
-        id: maven-version
+      # Build Container Image
+      - name: get date
+        if: inputs.do-containerize == true
+        id: time
+        uses: boredland/get-time-action@2.0.0
+        with:
+          timeZone: UTC
+          format: 'YYYYMMDD'
+
+      - name: prepare container image name
+        if: inputs.do-containerize == true
+        id: container-name-and-githash
         shell: bash
         run: |
-          MAVEN_VERSION=$(mvn --batch-mode -q \
-            -P repo-github \
-            --file pom.xml \
-            --settings .github/settings.xml \
-            help:evaluate \
-            -Dexpression=project.version \
-            -DforceStdout)
+          GITHUB_SHA_SHORT=$(git rev-parse --short HEAD)
+          echo "github_sha_short=$GITHUB_SHA_SHORT" >> $GITHUB_OUTPUT
+          echo "container-image=${{inputs.registry}}/${{github.repository_owner}}/${{github.event.repository.name}}:${{ steps.time.outputs.time }}_$GITHUB_SHA_SHORT" >> $GITHUB_OUTPUT
 
-          if [[ "$MAVEN_VERSION" == *-SNAPSHOT ]]; then
-            BASE_VERSION="${MAVEN_VERSION%-SNAPSHOT}"
-          else
-            BASE_VERSION="$MAVEN_VERSION"
-          fi
-
-          IMAGE_TAG="${BASE_VERSION}-dev.${{ github.run_number }}.${{ github.run_attempt }}"
-
-          echo "image-tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
-          echo "candidate-image=${{ inputs.registry }}/${{ github.repository_owner }}/${{ github.event.repository.name }}:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
-        env:
-          MAIN_GITHUB_RELEASE_USERNAME: ${{ secrets.MAIN_GITHUB_RELEASE_USERNAME }}
-          MAIN_GITHUB_RELEASE_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
-          GITHUB_ACCESS_TOKEN: ${{ secrets.MAIN_GITHUB_RELEASE_TOKEN }}
-
-      - name: Login to container registry
-        if: ${{ env.SHOULD_PUBLISH == 'true' }}
-        uses: docker/login-action@v4
+      - name: build & push container image '${{ steps.container-name-and-githash.outputs.container-image }}'
+        if: inputs.do-containerize == true && steps.branch-name.outputs.ref_branch == 'main' && github.event_name != 'pull_request'
+        uses: mr-smithers-excellent/docker-build-push@v7
         with:
+          image: ${{github.event.repository.name}}
+          addLatest: true
+          tags: ${{ steps.time.outputs.time }}_${{ steps.container-name-and-githash.outputs.github_sha_short }}, latest
+          dockerfile: ./Dockerfile
           registry: ${{ inputs.registry }}
           username: ${{ secrets.GHCR_USERNAME }}
           password: ${{ secrets.GHCR_PASSWORD }}
-      
-      - name: Set up Docker Buildx
-        if: ${{ env.SHOULD_PUBLISH == 'true' }}
-        uses: docker/setup-buildx-action@v4
-      
-      - name: Extract Docker metadata
-        if: ${{ env.SHOULD_PUBLISH == 'true' }}
-        id: metadata
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ inputs.registry }}/${{ github.repository }}
-          flavor: |
-            latest=false
-          tags: |
-            type=raw,value=${{ steps.maven-version.outputs.image-tag }}
-      
-      - name: Build and push container image
-        if: ${{ env.SHOULD_PUBLISH == 'true' }}
-        id: docker-build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile
-          push: true
-          platforms: linux/amd64
-          tags: ${{ steps.metadata.outputs.tags }}
-          labels: ${{ steps.metadata.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          sbom: true
-          provenance: mode=min
-      
-      - name: Publish container image output
-        id: published-image
-        if: >-
-          env.SHOULD_PUBLISH == 'true' &&
-          steps.docker-build.outcome == 'success'
-        shell: bash
-        env:
-          CONTAINER_IMAGE: ${{ steps.metadata.outputs.tags }}
-        run: |
-          echo "container-image=$CONTAINER_IMAGE" >> "$GITHUB_OUTPUT"
