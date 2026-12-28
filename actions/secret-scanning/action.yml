@@ -1,0 +1,110 @@
+name: Secret Scanning
+description: Scan a fresh Git checkout before AI execution using Betterleaks 1.10.1
+
+inputs:
+  scan-history:
+    description: 'Also scan available Git history (requires fetch-depth: 0)'
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Scan repository
+      shell: bash
+      env:
+        SCAN_HISTORY: ${{ inputs.scan-history }}
+      working-directory: ${{ github.workspace }}
+      run: |
+        set -euo pipefail
+        set +x
+        umask 077
+
+        work=$(mktemp -d "${RUNNER_TEMP}/betterleaks.XXXXXXXX")
+        trap 'rm -rf -- "$work"' EXIT
+        # Do not publish Git, download or scanner diagnostics.
+        exec 3>&1
+        exec > "$work/internal.log" 2>&1
+        trap 'echo "::error::Secret scanning failed or incomplete." >&3' ERR
+
+        repo="$GITHUB_WORKSPACE"
+        test "$(git rev-parse --show-toplevel)" = "$repo"
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        gitdir=$(git rev-parse --absolute-git-dir)
+        test "$gitdir" = "$repo/.git"
+        case "$SCAN_HISTORY" in
+          true)
+            if [[ "$(git rev-parse --is-shallow-repository)" != false ]]; then
+              echo "::error::History scanning requires fetch-depth: 0." >&3
+              exit 1
+            fi
+            git fsck --connectivity-only --no-reflogs
+            ;;
+          false) ;;
+          *)
+            echo "::error::scan-history must be true or false." >&3
+            exit 1
+            ;;
+        esac
+
+        mkdir -p "$work/ignore" "$work/home" "$work/scanroot/repo"
+        # Export only indexed content under a neutral root. Git does not
+        # recurse into submodules. Remove links from the temporary copy.
+        git checkout-index --all --prefix="$work/scanroot/repo/"
+        find "$work/scanroot/repo" -type l -delete
+
+        curl --fail --silent --show-error --location \
+          --proto '=https' --proto-redir '=https' \
+          --connect-timeout 15 --max-time 120 \
+          -o "$work/scanner.tgz" \
+          https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/betterleaks_1.10.1_linux_x64.tar.gz
+        printf '%s  %s\n' \
+          c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e \
+          "$work/scanner.tgz" | sha256sum --check --status
+        tar -xOzf "$work/scanner.tgz" betterleaks > "$work/betterleaks"
+        chmod 500 "$work/betterleaks"
+        cp "$GITHUB_ACTION_PATH/betterleaks.toml" "$work/policy.toml"
+        cd "$work"
+
+        scanner=(
+          env -i "PATH=/usr/bin:/bin" "HOME=$work/home" "LC_ALL=C"
+          "$work/betterleaks"
+          --config "$work/policy.toml"
+          --validation=false --redact=100
+          --ignore-gitleaks-allow --gitleaks-ignore-path "$work/ignore"
+          --exit-code 10 --timeout=300 --no-banner --no-color
+        )
+
+        scan() {
+          local name=$1 status=0
+          shift
+          "${scanner[@]}" "$@" --report-format json \
+            --report-path "$work/$name.json" \
+            > "$work/$name.log" 2>&1 || status=$?
+          if [[ "$status" == 10 ]]; then
+            # Only the allowlisted annotation text may reach the runner.
+            if ! jq -r --arg scan "$name" --arg root "$work/scanroot/repo/" \
+                -f "$GITHUB_ACTION_PATH/annotations.jq" "$work/$name.json" >&3; then
+              echo "::warning::Could not generate secret scanning annotations." >&3
+            fi
+            echo "::error::$name: Secrets detected." >&3
+            return 10
+          elif [[ "$status" != 0 ]]; then
+            echo "::error::$name: Scanner error (exit $status)." >&3
+            return 1
+          fi
+          # Exactly one JSON document, containing an empty findings array.
+          if ! jq -es '. == [[]]' "$work/$name.json" >/dev/null 2>&1; then
+            echo "::error::$name: Missing, invalid or nonempty report." >&3
+            return 1
+          fi
+          echo "$name: PASSED" >&3
+        }
+
+        scan filesystem dir "$work/scanroot"
+        if [[ "$SCAN_HISTORY" == true ]]; then
+          scan history git "$gitdir" \
+            --log-opts='--all --diff-merges=first-parent --no-renames --ignore-submodules=all'
+        fi
+
+        echo 'Secret scanning completed without findings.' >&3
