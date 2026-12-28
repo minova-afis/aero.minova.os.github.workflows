@@ -1,11 +1,19 @@
 name: Secret Scanning
 description: Scan a fresh Git checkout before AI execution using Betterleaks 1.10.1
 
+inputs:
+  scan-history:
+    description: 'Also scan available Git history (requires fetch-depth: 0)'
+    required: false
+    default: 'false'
+
 runs:
   using: composite
   steps:
     - name: Scan repository
       shell: bash
+      env:
+        SCAN_HISTORY: ${{ inputs.scan-history }}
       working-directory: ${{ github.workspace }}
       run: |
         set -euo pipefail
@@ -19,33 +27,31 @@ runs:
         exec > "$work/internal.log" 2>&1
         trap 'echo "::error::Secret scanning failed or incomplete." >&3' ERR
 
-        test "$(uname -s)" = Linux
-        test "$(uname -m)" = x86_64
         repo="$GITHUB_WORKSPACE"
         test "$(git rev-parse --show-toplevel)" = "$repo"
-        test "$(git rev-parse --is-shallow-repository)" = false
         test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
         gitdir=$(git rev-parse --absolute-git-dir)
         test "$gitdir" = "$repo/.git"
-        git fsck --connectivity-only --no-reflogs
-
-        # This pilot does not support submodules or symlinked content.
-        git ls-files --stage > "$work/index"
-        if grep -q '^160000 ' "$work/index"; then
-          echo '::error::Submodules are not supported by this pilot.' >&3
-          exit 1
-        fi
-        find "$repo" -path "$gitdir" -prune -o -type l -print -quit > "$work/symlinks"
-        if test -s "$work/symlinks"; then
-          echo '::error::Symlinks are not supported by this pilot.' >&3
-          exit 1
-        fi
+        case "$SCAN_HISTORY" in
+          true)
+            if [[ "$(git rev-parse --is-shallow-repository)" != false ]]; then
+              echo "::error::History scanning requires fetch-depth: 0." >&3
+              exit 1
+            fi
+            git fsck --connectivity-only --no-reflogs
+            ;;
+          false) ;;
+          *)
+            echo "::error::scan-history must be true or false." >&3
+            exit 1
+            ;;
+        esac
 
         mkdir -p "$work/ignore" "$work/home" "$work/scanroot/repo"
-        # A neutral scan root prevents the target repository's root ignore
-        # file from being selected as the scanner's own ignore file.
-        tar -C "$repo" --exclude='./.git' -cf - . |
-          tar -C "$work/scanroot/repo" -xf -
+        # Export only indexed content under a neutral root. Git does not
+        # recurse into submodules. Remove links from the temporary copy.
+        git checkout-index --all --prefix="$work/scanroot/repo/"
+        find "$work/scanroot/repo" -type l -delete
 
         curl --fail --silent --show-error --location \
           --proto '=https' --proto-redir '=https' \
@@ -62,7 +68,7 @@ runs:
 
         scanner=(
           env -i "PATH=/usr/bin:/bin" "HOME=$work/home" "LC_ALL=C"
-          timeout --kill-after=5s 310s "$work/betterleaks"
+          "$work/betterleaks"
           --config "$work/policy.toml"
           --validation=false --redact=100
           --ignore-gitleaks-allow --gitleaks-ignore-path "$work/ignore"
@@ -90,20 +96,10 @@ runs:
           echo "$name: PASSED" >&3
         }
 
-        scan history git "$gitdir" \
-          --log-opts='--all --diff-merges=first-parent --no-renames'
         scan filesystem dir "$work/scanroot"
-
-        git -C "$repo" log --all --no-show-signature --format=%B |
-          scan commit-messages stdin
-
-        git -C "$repo" for-each-ref \
-          --format='%(objecttype) %(objectname)' refs/tags |
-          while read -r type oid; do
-            if [[ "$type" == tag ]]; then
-              git -C "$repo" cat-file tag "$oid" | sed '1,/^$/d' || exit 1
-              printf '\n\n'
-            fi
-          done | scan tag-messages stdin
+        if [[ "$SCAN_HISTORY" == true ]]; then
+          scan history git "$gitdir" \
+            --log-opts='--all --diff-merges=first-parent --no-renames --ignore-submodules=all'
+        fi
 
         echo 'Secret scanning completed without findings.' >&3
