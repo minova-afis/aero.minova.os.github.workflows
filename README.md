@@ -56,6 +56,11 @@ Release workflow for Maven POM projects.
 #### `java-continuous-integration.yml`
 Standard CI pipeline for Java projects.
 
+#### `java-ci-versioned.yml`
+Set `do-containerize: true` to build images tagged with the Maven project version,
+run number and run attempt. For example, `2.1.11-SNAPSHOT` becomes `2.1.11-dev.142.1`.
+Published images also receive the `latest` tag. Omit `use-version-tag` when calling this workflow.
+
 #### `pom-continuous-integration.yml`
 CI pipeline for Maven POM projects.
 
